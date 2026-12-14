@@ -13,18 +13,48 @@ def expected_calibration_error(y_true: np.ndarray, y_prob: np.ndarray, n_bins: i
     Lưu ý: phải nhân trọng số `n_b / N` cho từng khoảng, KHÔNG lấy trung bình cộng đều qua các khoảng!
     """
     y = np.asarray(y_true, dtype=float).ravel()
-    p = np.clip(np.asarray(y_prob, dtype=float).ravel(), 0.0, 1.0)
+
+    p = np.clip(
+        np.asarray(y_prob, dtype=float).ravel(),
+        0.0,
+        1.0,
+    )
+
     n = len(y)
+
     if n == 0:
         return 0.0
-    edges = np.linspace(0.0, 1.0, n_bins + 1)
-    errs = []
+
+    edges = np.linspace(
+        0.0, 1.0, n_bins + 1
+    )
+
+    ece = 0.0
+
     for i in range(n_bins):
+
         lo, hi = edges[i], edges[i + 1]
-        m = (p >= lo) & (p <= hi if i == n_bins - 1 else p < hi)
-        if int(np.sum(m)) > 0:
-            errs.append(abs(float(np.mean(y[m])) - float(np.mean(p[m]))))
-    return float(np.mean(errs)) if errs else 0.0
+
+        # Bin cuối cùng chứa cả xác suất 1.0
+        m = (
+            (p >= lo)
+            & (p <= hi if i == n_bins - 1 else p < hi)
+        )
+
+        n_b = int(np.sum(m))
+
+        if n_b > 0:
+
+            acc = float(np.mean(y[m]))
+            conf = float(np.mean(p[m]))
+
+            bin_error = abs(acc - conf)
+
+            bin_weight = n_b / n
+
+            ece += bin_weight * bin_error
+
+    return float(ece)
 
 
 def make_same_budget_mix(
@@ -44,7 +74,55 @@ def make_same_budget_mix(
           ghép nối `[real_X, synth_X]` và `[real_y, synth_y]` với trọng số sao cho tổng trọng số thật bằng
           `(1 - alpha) * B` và tổng trọng số tổng hợp bằng `alpha * B` (phân đều trong mỗi nguồn).
     """
-    raise NotImplementedError("TODO CP5: make_same_budget_mix")
+     # Bước 1: Kiểm tra alpha hợp lệ
+    if not (0.0 <= alpha <= 0.95):
+        raise ValueError(
+            "alpha must be in [0.0, 0.95]"
+        )
+
+    # Bước 2: Xác định ngân sách huấn luyện
+    n_real = len(real_y)
+    n_synth = len(synth_y)
+
+    B = float(n_real)
+
+    # Bước 3: Trường hợp chỉ sử dụng dữ liệu thật
+    if alpha <= 0.0 or n_synth == 0:
+        return (
+            real_X.copy(),
+            real_y.copy(),
+            np.ones(n_real, dtype=float),
+        )
+
+    # Bước 4: Ghép embedding và label
+    X_mix = np.vstack(
+        [real_X, synth_X]
+    )
+
+    y_mix = np.concatenate(
+        [real_y, synth_y]
+    )
+
+    # Bước 5: Phân bổ trọng số dữ liệu thật
+    w_real = np.full(
+        n_real,
+        1.0 - alpha,
+        dtype=float,
+    )
+
+    # Bước 6: Phân bổ trọng số dữ liệu tổng hợp
+    w_synth = np.full(
+        n_synth,
+        alpha * B / n_synth,
+        dtype=float,
+    )
+
+    # Bước 7: Ghép vector trọng số
+    w_mix = np.concatenate(
+        [w_real, w_synth]
+    )
+
+    return X_mix, y_mix, w_mix
 
 
 def select_mix_ratio(sweep_rows: list[dict], max_day_drop: float = 0.02) -> dict:
@@ -66,7 +144,111 @@ def select_mix_ratio(sweep_rows: list[dict], max_day_drop: float = 0.02) -> dict
         `selected_night_rain_recall`, `selected_day_clear_f1`, `selected_day_clear_recall`,
         `eligible_alphas`, `rejected_alphas`.
     """
-    raise NotImplementedError("TODO CP5: select_mix_ratio")
+    if not sweep_rows:
+        raise ValueError("sweep_rows must not be empty")
+
+    # 1. Sắp xếp alpha tăng dần
+    rows = sorted(
+        sweep_rows,
+        key=lambda row: float(row["alpha"]),
+    )
+
+    # 2. Lấy baseline có alpha nhỏ nhất
+    baseline = rows[0]
+
+    def day_f1(row):
+        return float(
+            row.get(
+                "day_clear_f1",
+                row["day_clear_recall"],
+            )
+        )
+
+    baseline_f1 = day_f1(baseline)
+
+    baseline_recall = float(
+        baseline["day_clear_recall"]
+    )
+
+    # 3. Xác định hai ngưỡng bảo vệ
+    min_f1 = baseline_f1 - max_day_drop
+
+    min_recall = baseline_recall - max_day_drop
+
+    # 4. Phân loại các tỷ lệ alpha
+    eligible = []
+    rejected = []
+
+    for row in rows:
+
+        current_f1 = day_f1(row)
+
+        current_recall = float(
+            row["day_clear_recall"]
+        )
+
+        f1_ok = current_f1 + 1e-12 >= min_f1
+
+        recall_ok = (
+            current_recall + 1e-12 >= min_recall
+        )
+
+        if f1_ok and recall_ok:
+            eligible.append(row)
+        else:
+            rejected.append(row)
+
+    # 5. Tìm Night Rain Recall cao nhất
+    best_night_recall = max(
+        float(row["night_rain_recall"])
+        for row in eligible
+    )
+
+    # 6. Xử lý trường hợp bằng nhau
+    tied = [
+        row
+        for row in eligible
+        if abs(
+            float(row["night_rain_recall"])
+            - best_night_recall
+        ) <= 1e-9
+    ]
+
+    selected = min(
+        tied,
+        key=lambda row: float(row["alpha"]),
+    )
+
+    # 7. Trả kết quả theo contract
+    return {
+        "selected_alpha":
+            float(selected["alpha"]),
+
+        "baseline_day_clear_f1":
+            baseline_f1,
+
+        "min_allowed_day_clear_f1":
+            min_f1,
+
+        "selected_night_rain_recall":
+            float(selected["night_rain_recall"]),
+
+        "selected_day_clear_f1":
+            day_f1(selected),
+
+        "selected_day_clear_recall":
+            float(selected["day_clear_recall"]),
+
+        "eligible_alphas": [
+            float(row["alpha"])
+            for row in eligible
+        ],
+
+        "rejected_alphas": [
+            float(row["alpha"])
+            for row in rejected
+        ],
+    }
 
 
 def calibrate_decision_threshold(
@@ -84,7 +266,119 @@ def calibrate_decision_threshold(
 
     Trả về dict: `{"threshold": float, "night_rain_f1": float, "night_rain_recall": float, "day_clear_fpr": float}`.
     """
-    raise NotImplementedError("TODO CP5: calibrate_decision_threshold")
+    y = np.asarray(y_true).ravel()
+    p = np.asarray(y_prob, dtype=float).ravel()
+    slices = np.asarray(slice_ids).ravel()
+
+    # 1. Xác định hai slice cần đánh giá
+    day_mask = slices == 0
+    night_mask = slices == 3
+
+    y_day = y[day_mask]
+    p_day = p[day_mask]
+
+    y_night = y[night_mask]
+    p_night = p[night_mask]
+
+    rows = []
+
+    # 2. Sweep 15 thresholds
+    for t_int in range(15, 86, 5):
+
+        threshold = t_int / 100.0
+
+        pred_day = p_day >= threshold
+        pred_night = p_night >= threshold
+
+        # 3. Day Clear confusion counts
+        day_fp = int(np.sum(
+            (y_day == 0) & pred_day
+        ))
+
+        day_tn = int(np.sum(
+            (y_day == 0) & ~pred_day
+        ))
+
+        day_fpr = (
+            day_fp / max(1, day_fp + day_tn)
+        )
+
+        # 4. Night Rain confusion counts
+        night_tp = int(np.sum(
+            (y_night == 1) & pred_night
+        ))
+
+        night_fp = int(np.sum(
+            (y_night == 0) & pred_night
+        ))
+
+        night_fn = int(np.sum(
+            (y_night == 1) & ~pred_night
+        ))
+
+        night_recall = (
+            night_tp
+            / max(1, night_tp + night_fn)
+        )
+
+        night_f1 = (
+            2 * night_tp
+            / max(
+                1,
+                2 * night_tp + night_fp + night_fn,
+            )
+        )
+
+        rows.append({
+            "threshold": float(threshold),
+            "night_rain_f1": float(night_f1),
+            "night_rain_recall": float(night_recall),
+            "day_clear_fpr": float(day_fpr),
+        })
+
+    # 5. Giữ các threshold đạt Day FPR guardrail
+    eligible = [
+        row for row in rows
+        if row["day_clear_fpr"] <= max_day_fpr
+    ]
+
+    # 6. Fallback nếu không có threshold hợp lệ
+    if not eligible:
+
+        min_fpr = min(
+            row["day_clear_fpr"]
+            for row in rows
+        )
+
+        eligible = [
+            row for row in rows
+            if row["day_clear_fpr"] == min_fpr
+        ]
+
+    # 7. Tìm Night Rain F1 cao nhất
+    best_f1 = max(
+        row["night_rain_f1"]
+        for row in eligible
+    )
+
+    tied = [
+        row for row in eligible
+        if abs(
+            row["night_rain_f1"] - best_f1
+        ) <= 1e-9
+    ]
+
+    # 8. Ưu tiên threshold gần 0.50 nhất
+    # Nếu cùng khoảng cách, chọn threshold nhỏ hơn
+    selected = min(
+        tied,
+        key=lambda row: (
+            abs(round(row["threshold"] * 100) - 50),
+            row["threshold"],
+        ),
+    )
+
+    return selected
 
 
 def build_v2_recipe(
