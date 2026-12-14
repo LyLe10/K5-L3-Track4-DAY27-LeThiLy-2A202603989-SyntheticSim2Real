@@ -106,7 +106,7 @@ def filter_label_trust(
 
     ghost_count = np.asarray(gen_pack["ghost_count"])
 
-    total = len(gen_pack["label"])
+    total = len(prompt_boxes)
 
     verifier_areas = box_area(verifier_boxes)
 
